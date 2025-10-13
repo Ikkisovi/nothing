@@ -5,7 +5,8 @@ from AlgorithmImports import *
 import pandas as pd
 import numpy as np
 from abc import ABC, abstractmethod
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
+from datetime import time
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -28,6 +29,121 @@ class BaseFactor(ABC):
     def frequency(self) -> str:
         """因子频率: 'minute' or 'daily'"""
         pass
+
+# ================== 公共工具函数 ==================
+
+def _neutralize_against_momentum(
+    df: pd.DataFrame,
+    factor_columns: List[str],
+    momentum_lookback: int = 20,
+    min_obs: int = 10,
+    suffix: str = "_momentum_neutral"
+) -> pd.DataFrame:
+    """为给定列添加动量中性化残差列。
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        包含Symbol、date和Close列的截面日频数据。
+    factor_columns : List[str]
+        需要做动量中性化的因子列。
+    momentum_lookback : int, optional
+        计算动量的回溯窗口，默认20日。
+    min_obs : int, optional
+        进行截面回归时要求的最少样本数，默认10。
+    suffix : str, optional
+        动量中性化列的后缀名，默认"_momentum_neutral"。
+
+    Returns
+    -------
+    pd.DataFrame
+        添加了动量中性化列的数据副本。
+    """
+
+    if not factor_columns:
+        return df
+
+    required_cols = {'Symbol', 'date', 'Close'}
+    if not required_cols.issubset(df.columns):
+        return df
+
+    result_df = df.copy()
+    momentum_col = result_df.groupby('Symbol')['Close'].transform(
+        lambda x: x.pct_change(momentum_lookback)
+    )
+    result_df['_momentum_base'] = momentum_col
+
+    for col in factor_columns:
+        if col in result_df.columns:
+            result_df[f"{col}{suffix}"] = result_df[col]
+
+    for date, date_data in result_df.groupby('date'):
+        momentum_slice = date_data['_momentum_base']
+        if momentum_slice.notna().sum() < min_obs:
+            continue
+
+        for col in factor_columns:
+            if col not in date_data.columns:
+                continue
+
+            neutral_col = f"{col}{suffix}"
+            values = date_data[col]
+            valid_mask = momentum_slice.notna() & values.notna()
+
+            if valid_mask.sum() < min_obs:
+                continue
+
+            X = momentum_slice[valid_mask]
+            Y = values[valid_mask]
+
+            X_mean = X.mean()
+            Y_mean = Y.mean()
+            X_centered = X - X_mean
+            denom = (X_centered ** 2).sum()
+
+            if denom <= 1e-12:
+                continue
+
+            beta = ((X_centered) * (Y - Y_mean)).sum() / denom
+            alpha = Y_mean - beta * X_mean
+            residuals = Y - (alpha + beta * X)
+
+            result_df.loc[date_data.index[valid_mask], neutral_col] = residuals
+
+    return result_df.drop(columns=['_momentum_base'])
+
+
+def _get_datetime_series(df: pd.DataFrame) -> pd.Series:
+    """尝试从常见列名中解析分钟级时间列。"""
+
+    for column in ['Time', 'time', 'Datetime', 'datetime', 'DateTime']:
+        if column in df.columns:
+            try:
+                return pd.to_datetime(df[column])
+            except Exception:
+                continue
+    return None
+
+
+def _regular_trading_minutes_mask(df: pd.DataFrame, datetime_series: Optional[pd.Series]) -> pd.Series:
+    """构造常规交易时间段(09:35-11:30, 13:00-14:55)的布尔掩码。"""
+
+    if datetime_series is None:
+        return pd.Series(True, index=df.index)
+
+    times = datetime_series.dt.time
+    morning_mask = (times >= time(9, 35)) & (times <= time(11, 30))
+    afternoon_mask = (times >= time(13, 0)) & (times <= time(14, 55))
+    return pd.Series(morning_mask | afternoon_mask, index=df.index)
+
+
+def _minute_group_keys(df: pd.DataFrame) -> List[str]:
+    """根据是否存在Symbol列确定分钟数据的分组键。"""
+
+    keys: List[str] = ['date']
+    if 'Symbol' in df.columns:
+        keys.insert(0, 'Symbol')
+    return keys
 
 # ================== 筹码分布因子 ==================
 
@@ -108,13 +224,13 @@ class ChipDistributionFactors(BaseFactor):
             df.loc[symbol_mask, 'chip_dist6'] = chip_dist6
         
         # 填充NaN值
-        chip_cols = ['chip_dist1', 'chip_dist2', 'chip_dist3', 
+        chip_cols = ['chip_dist1', 'chip_dist2', 'chip_dist3',
                     'chip_dist4', 'chip_dist5', 'chip_dist6']
         for col in chip_cols:
             if col in df.columns:
                 df[col] = df[col].replace([np.inf, -np.inf], 0).fillna(0)
-        
-        return df
+
+        return _neutralize_against_momentum(df, chip_cols)
 
 class ASRFactors(BaseFactor):
     """ASR (Active Share Ratio) 因子族"""
@@ -191,7 +307,8 @@ class ASRFactors(BaseFactor):
             df.loc[symbol_mask, 'asr_above_t'] = asr_above_t
             df.loc[symbol_mask, 'asr_below_t'] = asr_below_t
         
-        return df
+        asr_cols = ['asr_t', 'asr_upper_t', 'asr_lower_t', 'asr_above_t', 'asr_below_t']
+        return _neutralize_against_momentum(df, asr_cols)
 
 # ================== 分钟级因子 ==================
 
@@ -360,7 +477,7 @@ class DiffStdFactor(BaseFactor):
 
 class VolumeSRFactor(BaseFactor):
     """支撑阻力成交量因子"""
-    
+
     @property
     def name(self):
         return "volume_sr_factor"
@@ -397,8 +514,169 @@ class VolumeSRFactor(BaseFactor):
         # 计算因子值
         volume_diff = support_volume - resistance_volume
         factor_value = volume_diff / shares_outstanding
-        
+
         return pd.Series([factor_value] * len(df), index=df.index)
+
+
+class ReverseFactor(BaseFactor):
+    """日内收益率逆转因子 (Reverse)。"""
+
+    @property
+    def name(self):
+        return "reverse_factor"
+
+    @property
+    def frequency(self):
+        return "minute"
+
+    def calculate(self, minute_data: pd.DataFrame, **kwargs) -> pd.Series:
+        df = minute_data.copy()
+        datetime_series = _get_datetime_series(df)
+
+        if 'date' not in df.columns:
+            if datetime_series is not None:
+                df['date'] = datetime_series.dt.date
+            else:
+                df['date'] = pd.NaT
+
+        group_keys = _minute_group_keys(df)
+        df['minute_return'] = df.groupby(group_keys)['Close'].pct_change()
+        trading_mask = _regular_trading_minutes_mask(df, datetime_series)
+
+        result = pd.Series(np.nan, index=df.index, dtype=float)
+
+        for _, group in df.groupby(group_keys):
+            group_mask = trading_mask.loc[group.index]
+            selected = group.loc[group_mask]
+            returns = selected['minute_return'].dropna()
+
+            if len(returns) == 0:
+                value = np.nan
+            else:
+                value = -returns.mean()
+
+            result.loc[group.index] = value
+
+        return result
+
+
+class ReverseImpactPositiveFactor(BaseFactor):
+    """高成交量下的正向动量逆转因子 (Reverse_Imp_pos)。"""
+
+    @property
+    def name(self):
+        return "reverse_impact_positive"
+
+    @property
+    def frequency(self):
+        return "minute"
+
+    def calculate(self, minute_data: pd.DataFrame, **kwargs) -> pd.Series:
+        df = minute_data.copy()
+        datetime_series = _get_datetime_series(df)
+
+        if 'date' not in df.columns:
+            if datetime_series is not None:
+                df['date'] = datetime_series.dt.date
+            else:
+                df['date'] = pd.NaT
+
+        group_keys = _minute_group_keys(df)
+        df['minute_return'] = df.groupby(group_keys)['Close'].pct_change()
+        if 'Volume' in df.columns:
+            df['Volume'] = df['Volume'].fillna(0)
+        else:
+            df['Volume'] = 0
+        trading_mask = _regular_trading_minutes_mask(df, datetime_series)
+
+        result = pd.Series(np.nan, index=df.index, dtype=float)
+
+        for _, group in df.groupby(group_keys):
+            group_mask = trading_mask.loc[group.index]
+            selected = group.loc[group_mask]
+
+            if selected.empty:
+                result.loc[group.index] = np.nan
+                continue
+
+            volumes = selected['Volume']
+            vol_mean = volumes.mean()
+            vol_std = volumes.std(ddof=0)
+            if np.isnan(vol_std):
+                vol_std = 0.0
+            vol_up = vol_mean + vol_std
+
+            cond = (selected['minute_return'] > 0) & (selected['Volume'] > vol_up)
+            cond &= selected['minute_return'].notna()
+
+            if cond.sum() == 0:
+                value = np.nan
+            else:
+                value = selected.loc[cond, 'minute_return'].mean()
+
+            result.loc[group.index] = value
+
+        return result
+
+
+class ReverseImpactNegativeFactor(BaseFactor):
+    """低成交量下的负向动量逆转因子 (Reverse_Imp_neg)。"""
+
+    @property
+    def name(self):
+        return "reverse_impact_negative"
+
+    @property
+    def frequency(self):
+        return "minute"
+
+    def calculate(self, minute_data: pd.DataFrame, **kwargs) -> pd.Series:
+        df = minute_data.copy()
+        datetime_series = _get_datetime_series(df)
+
+        if 'date' not in df.columns:
+            if datetime_series is not None:
+                df['date'] = datetime_series.dt.date
+            else:
+                df['date'] = pd.NaT
+
+        group_keys = _minute_group_keys(df)
+        df['minute_return'] = df.groupby(group_keys)['Close'].pct_change()
+        if 'Volume' in df.columns:
+            df['Volume'] = df['Volume'].fillna(0)
+        else:
+            df['Volume'] = 0
+        trading_mask = _regular_trading_minutes_mask(df, datetime_series)
+
+        result = pd.Series(np.nan, index=df.index, dtype=float)
+
+        for _, group in df.groupby(group_keys):
+            group_mask = trading_mask.loc[group.index]
+            selected = group.loc[group_mask]
+
+            if selected.empty:
+                result.loc[group.index] = np.nan
+                continue
+
+            volumes = selected['Volume']
+            vol_mean = volumes.mean()
+            vol_std = volumes.std(ddof=0)
+            if np.isnan(vol_std):
+                vol_std = 0.0
+            vol_low = max(vol_mean - vol_std, 0)
+
+            cond = (selected['minute_return'] < 0) & (selected['Volume'] < vol_low)
+            cond &= selected['minute_return'].notna()
+
+            if cond.sum() == 0:
+                value = np.nan
+            else:
+                value = selected.loc[cond, 'minute_return'].mean()
+
+            result.loc[group.index] = value
+
+        return result
+
 
 class ResiliencyFactor(BaseFactor):
     """价格强性因子"""
