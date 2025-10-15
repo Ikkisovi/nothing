@@ -12,23 +12,28 @@ warnings.filterwarnings('ignore')
 
 class BaseFactor(ABC):
     """因子基类"""
-    
+
     @abstractmethod
     def calculate(self, data: pd.DataFrame, **kwargs) -> pd.Series:
         """计算因子"""
         pass
-    
+
     @property
     @abstractmethod
     def name(self) -> str:
         """因子名称"""
         pass
-    
+
     @property
     @abstractmethod
     def frequency(self) -> str:
         """因子频率: 'minute' or 'daily'"""
         pass
+
+    @property
+    def data_type(self) -> str:
+        """因子所需的数据类型, 默认为价格/成交量类数据。"""
+        return "price"
 
 # ================== 公共工具函数 ==================
 
@@ -680,26 +685,26 @@ class ReverseImpactNegativeFactor(BaseFactor):
 
 class ResiliencyFactor(BaseFactor):
     """价格强性因子"""
-    
+
     @property
     def name(self):
         return "resiliency_factor"
-    
+
     @property
     def frequency(self):
         return "minute"
-    
+
     def calculate(self, minute_data: pd.DataFrame, shares_outstanding: float = 1e9, **kwargs) -> pd.Series:
         """计算价格强性因子"""
         df = minute_data.copy()
-        
+
         # 计算turnover
         turnover = df['Volume'] / shares_outstanding
         turnover = turnover.replace(0, 1e-10)
-        
+
         # 计算价格强性
         resiliency = (df['High'] - df['Low']) / turnover
-        
+
         # 处理异常值
         mean_val = resiliency.mean()
         std_val = resiliency.std()
@@ -708,8 +713,96 @@ class ResiliencyFactor(BaseFactor):
                 lower=mean_val - 3*std_val,
                 upper=mean_val + 3*std_val
             )
-        
+
         return resiliency.fillna(0)
+
+
+class SmallOrderMisalignmentFactor(BaseFactor):
+    """小单错位因子"""
+
+    @property
+    def name(self) -> str:
+        return "small_order_misalignment"
+
+    @property
+    def frequency(self) -> str:
+        return "minute"
+
+    @property
+    def data_type(self) -> str:
+        return "orderflow"
+
+    def calculate(
+        self,
+        minute_data: pd.DataFrame,
+        order_flow: Optional[pd.DataFrame] = None,
+        min_small_trades: int = 3,
+        smoothing_window: int = 5,
+        **kwargs,
+    ) -> pd.Series:
+        """基于订单流构造小单错位因子。"""
+
+        if minute_data.empty:
+            return pd.Series(dtype=float)
+
+        df = minute_data.copy()
+
+        if 'Time' not in df.columns or 'Close' not in df.columns:
+            return pd.Series(0.0, index=df.index)
+
+        df['Time'] = pd.to_datetime(df['Time'])
+
+        if order_flow is None or order_flow.empty:
+            return pd.Series(0.0, index=df.index)
+
+        flow = order_flow.copy()
+        if 'Time' in flow.columns:
+            flow['Time'] = pd.to_datetime(flow['Time'])
+
+        required_cols = {
+            'small_buy_volume', 'small_sell_volume', 'total_volume',
+            'small_trade_count', 'total_trade_count'
+        }
+        missing_cols = required_cols.difference(flow.columns)
+
+        if missing_cols:
+            return pd.Series(0.0, index=df.index)
+
+        merged = pd.merge(df[['Time', 'Close']], flow, on='Time', how='left')
+
+        for col in required_cols:
+            merged[col] = merged[col].fillna(0.0)
+
+        small_volume = merged['small_buy_volume'] + merged['small_sell_volume']
+        total_volume = merged['total_volume'].replace(0, np.nan)
+        price_change = merged['Close'].pct_change().fillna(0.0)
+
+        imbalance = (merged['small_buy_volume'] - merged['small_sell_volume'])
+        imbalance = imbalance.replace(0, 0.0)
+        imbalance = imbalance / small_volume.replace(0, np.nan)
+        imbalance = imbalance.fillna(0.0)
+
+        participation = (small_volume / total_volume).fillna(0.0)
+
+        direction = np.sign(price_change)
+        misalignment_raw = -imbalance * direction
+
+        valid_mask = (
+            (merged['small_trade_count'] >= min_small_trades) &
+            (merged['total_trade_count'] > 0) &
+            (total_volume.notna())
+        )
+
+        misalignment = misalignment_raw.where(valid_mask, 0.0) * participation
+
+        if smoothing_window and smoothing_window > 1:
+            misalignment = misalignment.rolling(
+                window=smoothing_window,
+                min_periods=1
+            ).mean()
+
+        result = pd.Series(misalignment.values, index=df.index)
+        return result.fillna(0.0)
 
 class MFIRangeReversalFactor(BaseFactor):
     """MFI日内振幅反转因子"""
@@ -1437,9 +1530,13 @@ class AttentionSpilloverFactor(BaseFactor):
 
 class FactorLibrary:
     """因子库管理器"""
-    
+
     def __init__(self):
         self.factors = {}
+        self.factors_by_frequency: Dict[str, Dict[str, Dict[str, BaseFactor]]] = {
+            "minute": {},
+            "daily": {}
+        }
         self._register_all_factors()
     
     def _register_all_factors(self):
@@ -1457,6 +1554,7 @@ class FactorLibrary:
         self.register_factor(DiffStdFactor())
         self.register_factor(VolumeSRFactor())
         self.register_factor(ResiliencyFactor())
+        self.register_factor(SmallOrderMisalignmentFactor())
         self.register_factor(VWAPVolumeDivergence())
         self.register_factor(VWAPVolumeChangeCorr())
         self.register_factor(AccumulatedSwingIndex())          # ASI累积版本
@@ -1468,37 +1566,74 @@ class FactorLibrary:
     def register_factor(self, factor: BaseFactor):
         """注册新因子"""
         self.factors[factor.name] = factor
-    
+
+        freq = factor.frequency
+        factor_type = getattr(factor, "data_type", "price")
+        freq_dict = self.factors_by_frequency.setdefault(freq, {})
+        type_dict = freq_dict.setdefault(factor_type, {})
+        type_dict[factor.name] = factor
+
     def get_factor(self, name: str) -> BaseFactor:
         """获取因子"""
         return self.factors.get(name)
-    
+
     def get_all_factor_names(self) -> List[str]:
         """获取所有因子名称"""
         return list(self.factors.keys())
-    
-    def get_minute_factors(self) -> List[str]:
-        """获取所有分钟级因子"""
-        return [name for name, factor in self.factors.items() 
-                if factor.frequency == "minute"]
-    
-    def get_daily_factors(self) -> List[str]:
-        """获取所有日频因子"""
-        return [name for name, factor in self.factors.items() 
-                if factor.frequency == "daily"]
-    
-    def calculate_minute_factors(self, minute_data: pd.DataFrame, **kwargs) -> pd.DataFrame:
+
+    def get_minute_factors(self, factor_type: Optional[str] = None) -> List[str]:
+        """获取分钟级因子，可按数据类型过滤"""
+        freq_dict = self.factors_by_frequency.get("minute", {})
+
+        if factor_type:
+            return list(freq_dict.get(factor_type, {}).keys())
+
+        names: List[str] = []
+        for type_dict in freq_dict.values():
+            names.extend(type_dict.keys())
+        return names
+
+    def get_daily_factors(self, factor_type: Optional[str] = None) -> List[str]:
+        """获取日频因子，可按数据类型过滤"""
+        freq_dict = self.factors_by_frequency.get("daily", {})
+
+        if factor_type:
+            return list(freq_dict.get(factor_type, {}).keys())
+
+        names: List[str] = []
+        for type_dict in freq_dict.values():
+            names.extend(type_dict.keys())
+        return names
+
+    def get_minute_factor_types(self) -> List[str]:
+        """获取分钟级因子支持的数据类型列表"""
+        return list(self.factors_by_frequency.get("minute", {}).keys())
+
+    def get_daily_factor_types(self) -> List[str]:
+        """获取日频因子支持的数据类型列表"""
+        return list(self.factors_by_frequency.get("daily", {}).keys())
+
+    def calculate_minute_factors(
+        self,
+        minute_data: pd.DataFrame,
+        order_flow: Optional[pd.DataFrame] = None,
+        **kwargs
+    ) -> pd.DataFrame:
         """计算所有分钟级因子"""
         result = minute_data.copy()
-        
+
         for factor_name in self.get_minute_factors():
             factor = self.get_factor(factor_name)
             try:
-                result[factor_name] = factor.calculate(minute_data, **kwargs)
+                factor_kwargs = dict(kwargs)
+                if getattr(factor, "data_type", "price") == "orderflow":
+                    factor_kwargs["order_flow"] = order_flow
+
+                result[factor_name] = factor.calculate(minute_data, **factor_kwargs)
             except Exception as e:
                 print(f"Error calculating {factor_name}: {str(e)}")
                 result[factor_name] = 0
-        
+
         return result
     
     def calculate_daily_factors(self, daily_data: pd.DataFrame, **kwargs) -> pd.DataFrame:

@@ -5,6 +5,7 @@ from model_selector import AdaptiveTradingModel
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from QuantConnect.Data.Consolidators import TradeBarConsolidator
 
 # main.py - 修改部分
 
@@ -56,6 +57,12 @@ class AdaptiveFactorStrategy(QCAlgorithm):
         self.calculated_dates = set()
         self.today_minute_data = {}
         self.current_processing_date = None
+        self.today_order_flow = {}
+        self.historical_order_flow = {}
+        self.last_trade_price = {}
+        self.last_trade_direction = {}
+        self.small_order_share_threshold = 200  # 小单阈值（股数）
+        self.minute_consolidators = {}
         
         # 股票池
         tickers = ["HOOD", "PLTR", "NVDA", "AAPL", "GOOG", "UNH", "NVO", 'OPEN', 'CCL','ORLY','NXT','EADSY','AGESY','USFD','AGRX','BDRBF','PEP'
@@ -65,13 +72,22 @@ class AdaptiveFactorStrategy(QCAlgorithm):
         # 添加股票到universe
         for ticker in tickers:
             try:
-                symbol = self.AddEquity(ticker, Resolution.Minute).Symbol
+                equity = self.AddEquity(ticker, Resolution.Tick)
+                symbol = equity.Symbol
                 self.symbols.append(symbol)
                 self.today_minute_data[symbol] = []
+                self.today_order_flow[symbol] = {}
+                self.last_trade_price[symbol] = None
+                self.last_trade_direction[symbol] = 0
+
+                consolidator = TradeBarConsolidator(timedelta(minutes=1))
+                consolidator.DataConsolidated += self._create_minute_bar_handler(symbol)
+                self.SubscriptionManager.AddConsolidator(symbol, consolidator)
+                self.minute_consolidators[symbol] = consolidator
             except Exception as e:
                 self.Debug(f"无法添加股票: {ticker} -> {str(e)}")
                 continue
-        
+
         # 添加SPY作为市场基准
         self.spy = self.AddEquity("SPY", Resolution.Minute).Symbol
         
@@ -93,9 +109,9 @@ class AdaptiveFactorStrategy(QCAlgorithm):
             'cs_adjusted_momentum', 'contrarian_momentum_corr_factor',
             'dP_P_Corr', 'trend_following_intensity',
             'diff_std_factor', 'volume_sr_factor',
-            'resiliency_factor',
-            'LoneGoose', 'drift_factor', 'attention_spillover', 
-            "swing_index", "accumulated_swing_index", 
+            'resiliency_factor', 'small_order_misalignment',
+            'LoneGoose', 'drift_factor', 'attention_spillover',
+            "swing_index", "accumulated_swing_index",
             "vwap_volume_change_corr", "vwap_volume_divergence",'illiq_factor'
         ]
         
@@ -255,63 +271,203 @@ class AdaptiveFactorStrategy(QCAlgorithm):
         """处理数据事件 - 包含动态止损监控"""
         current_time = self.Time
         current_date = current_time.date()
-        
+
         # 收集分钟数据
         if self.current_processing_date != current_date:
             if self.current_processing_date is not None and self.today_minute_data:
                 if self.current_processing_date not in self.historical_minute_data:
                     self.historical_minute_data[self.current_processing_date] = {}
-                
+
                 for symbol, bars in self.today_minute_data.items():
                     if bars:
                         self.historical_minute_data[self.current_processing_date][symbol.Value] = bars.copy()
-            
+
+                if self.current_processing_date not in self.historical_order_flow:
+                    self.historical_order_flow[self.current_processing_date] = {}
+
+                for symbol, flow_map in self.today_order_flow.items():
+                    if flow_map:
+                        serialized = self._serialize_order_flow(symbol, flow_map)
+                        self.historical_order_flow[self.current_processing_date][symbol.Value] = serialized
+
             for symbol in self.today_minute_data:
                 self.today_minute_data[symbol] = []
-            
+            for symbol in self.today_order_flow:
+                self.today_order_flow[symbol] = {}
+                self.last_trade_price[symbol] = None
+                self.last_trade_direction[symbol] = 0
+
             self.current_processing_date = current_date
-        
+
         for symbol in self.symbols:
-            if not data.Bars.ContainsKey(symbol):
-                continue
-            
-            bar = data.Bars[symbol]
-            
-            self.today_minute_data[symbol].append({
-                'Time': current_time,
-                'Symbol': symbol.Value,
-                'Open': bar.Open,
-                'High': bar.High,
-                'Low': bar.Low,
-                'Close': bar.Close,
-                'Volume': bar.Volume
-            })
-        
+            if data.Ticks.ContainsKey(symbol):
+                for tick in data.Ticks[symbol]:
+                    self.ProcessTradeTick(symbol, tick)
+
         # 动态止损监控（仅在非预热期且有持仓时）
         if not self.IsWarmingUp and self.current_holdings:
             # 检查时间：必须晚于10:00
             if current_time.time() >= self.stop_loss_start_time:
-                self.CheckDynamicStopLoss(data)
+                self.CheckDynamicStopLoss()
+
+    def _create_minute_bar_handler(self, symbol):
+        def handler(sender, bar):
+            self.OnMinuteBar(symbol, bar)
+        return handler
+
+    def OnMinuteBar(self, symbol, bar):
+        """分钟级TradeBar合成回调"""
+        try:
+            bar_start = bar.EndTime - bar.Period
+        except AttributeError:
+            bar_start = bar.EndTime - timedelta(minutes=1)
+
+        record = {
+            'Time': bar_start,
+            'Symbol': symbol.Value,
+            'Open': bar.Open,
+            'High': bar.High,
+            'Low': bar.Low,
+            'Close': bar.Close,
+            'Volume': bar.Volume
+        }
+
+        if symbol not in self.today_minute_data:
+            self.today_minute_data[symbol] = []
+
+        self.today_minute_data[symbol].append(record)
+
+    def ProcessTradeTick(self, symbol, tick):
+        """聚合Tick级订单流数据"""
+        if tick.TickType != TickType.Trade:
+            return
+
+        price = float(getattr(tick, 'LastPrice', 0) or tick.Value)
+        quantity = getattr(tick, 'Quantity', 0)
+
+        if price is None or quantity is None or quantity <= 0:
+            return
+
+        quantity = float(quantity)
+
+        minute_time = tick.Time.replace(second=0, microsecond=0)
+
+        flow_map = self.today_order_flow.setdefault(symbol, {})
+        record = flow_map.setdefault(minute_time, {
+            'small_buy_volume': 0.0,
+            'small_sell_volume': 0.0,
+            'small_buy_turnover': 0.0,
+            'small_sell_turnover': 0.0,
+            'small_trade_count': 0,
+            'total_volume': 0.0,
+            'total_turnover': 0.0,
+            'total_trade_count': 0,
+            'buy_volume': 0.0,
+            'sell_volume': 0.0
+        })
+
+        direction = self._classify_tick_direction(symbol, price)
+
+        record['total_volume'] += quantity
+        record['total_turnover'] += quantity * price
+        record['total_trade_count'] += 1
+
+        if direction > 0:
+            record['buy_volume'] += quantity
+        elif direction < 0:
+            record['sell_volume'] += quantity
+
+        if quantity <= self.small_order_share_threshold:
+            if direction > 0:
+                record['small_buy_volume'] += quantity
+                record['small_buy_turnover'] += quantity * price
+            elif direction < 0:
+                record['small_sell_volume'] += quantity
+                record['small_sell_turnover'] += quantity * price
+
+            record['small_trade_count'] += 1
+
+    def _classify_tick_direction(self, symbol, price):
+        last_price = self.last_trade_price.get(symbol)
+        direction = 0
+
+        if last_price is None:
+            direction = 0
+        elif price > last_price:
+            direction = 1
+        elif price < last_price:
+            direction = -1
+        else:
+            direction = self.last_trade_direction.get(symbol, 0)
+
+        self.last_trade_price[symbol] = price
+
+        if direction != 0:
+            self.last_trade_direction[symbol] = direction
+
+        return direction
+
+    def _serialize_order_flow(self, symbol, flow_map):
+        records = []
+        for minute_time, metrics in sorted(flow_map.items()):
+            record = {
+                'Time': minute_time,
+                'Symbol': symbol.Value,
+                'small_buy_volume': metrics.get('small_buy_volume', 0.0),
+                'small_sell_volume': metrics.get('small_sell_volume', 0.0),
+                'small_buy_turnover': metrics.get('small_buy_turnover', 0.0),
+                'small_sell_turnover': metrics.get('small_sell_turnover', 0.0),
+                'small_trade_count': metrics.get('small_trade_count', 0),
+                'total_volume': metrics.get('total_volume', 0.0),
+                'total_turnover': metrics.get('total_turnover', 0.0),
+                'total_trade_count': metrics.get('total_trade_count', 0),
+                'buy_volume': metrics.get('buy_volume', 0.0),
+                'sell_volume': metrics.get('sell_volume', 0.0)
+            }
+            records.append(record)
+        return records
+
+    def GetOrderFlowData(self, process_date, symbol_str):
+        """根据日期与标的获取分钟订单流DataFrame"""
+        records = []
+        symbol_obj = self.GetSymbol(symbol_str)
+
+        if symbol_obj and process_date == self.current_processing_date:
+            flow_map = self.today_order_flow.get(symbol_obj, {})
+            records = self._serialize_order_flow(symbol_obj, flow_map)
+        else:
+            day_flow = self.historical_order_flow.get(process_date, {})
+            records = day_flow.get(symbol_str, [])
+
+        if not records:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(records)
+        if 'Time' in df.columns:
+            df['Time'] = pd.to_datetime(df['Time'])
+        return df
     
-    def CheckDynamicStopLoss(self, data):
+    def CheckDynamicStopLoss(self):
         """检查动态止损条件"""
         try:
             # 计算持仓股票的盈亏
             holdings_pnl = []
             stocks_to_liquidate = []
-            
+
             for ticker in self.current_holdings:
                 symbol_obj = self.GetSymbol(ticker)
-                
+
                 if not symbol_obj or symbol_obj not in self.Securities:
                     continue
-                
-                if not data.Bars.ContainsKey(symbol_obj):
+
+                security = self.Securities[symbol_obj]
+
+                if not security.HasData:
                     continue
-                
-                current_price = data.Bars[symbol_obj].Close
+
+                current_price = security.Price
                 entry_price = self.entry_prices.get(ticker)
-                
+
                 if not entry_price or entry_price <= 0:
                     continue
                 
@@ -493,14 +649,16 @@ class AdaptiveFactorStrategy(QCAlgorithm):
         minute_factors_data = []
         for symbol_str in combined_data['Symbol'].unique():
             symbol_data = combined_data[combined_data['Symbol'] == symbol_str].copy()
-            
+
             if len(symbol_data) == 0:
                 continue
-            
+
             symbol_data = self.factor_calculator.calculate_all_minute_factors(
-                symbol_data, symbol=symbol_str
+                symbol_data,
+                symbol=symbol_str,
+                order_flow=self.GetOrderFlowData(process_date, symbol_str)
             )
-            
+
             minute_factors_data.append(symbol_data)
         
         if minute_factors_data:
@@ -516,7 +674,7 @@ class AdaptiveFactorStrategy(QCAlgorithm):
         minute_factor_names = [
             'dP_P_Corr', 'trend_following_intensity', 'diff_std_factor',
             'volume_sr_factor', 'resiliency_factor', 'contrarian_momentum_corr_factor',
-            'attention_spillover', 'swing_index', 'accumulated_swing_index',
+            'small_order_misalignment', 'attention_spillover', 'swing_index', 'accumulated_swing_index',
             'vwap_volume_change_corr', 'vwap_volume_divergence','illiq_factor'
         ]
         

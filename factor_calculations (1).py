@@ -17,17 +17,23 @@ class FactorCalculator:
         self.shares_outstanding_dict = shares_outstanding_dict or {}
         self.factor_library = FactorLibrary()
         
-    def calculate_all_minute_factors(self, minute_data: pd.DataFrame, symbol: str = None) -> pd.DataFrame:
+    def calculate_all_minute_factors(
+        self,
+        minute_data: pd.DataFrame,
+        symbol: str = None,
+        order_flow: pd.DataFrame = None
+    ) -> pd.DataFrame:
         """计算所有分钟级因子"""
         # 获取流通股本
         shares_outstanding = self.shares_outstanding_dict.get(symbol, 1e9)
-        
+
         # 使用因子库计算所有分钟级因子
         result = self.factor_library.calculate_minute_factors(
-        minute_data,
-        shares_outstanding=shares_outstanding,
-        d=10  # ILLIQ的滚动窗口参数
-    )
+            minute_data,
+            shares_outstanding=shares_outstanding,
+            d=10,  # ILLIQ的滚动窗口参数
+            order_flow=order_flow
+        )
         
         # 添加其他特殊因子（孤雁、随波逐流等）
         result['LoneGoose'] = self.calculate_lone_goose_factor(minute_data)
